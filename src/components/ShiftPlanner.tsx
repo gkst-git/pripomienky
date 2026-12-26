@@ -1,37 +1,99 @@
 import { useMemo, useState } from 'react';
 import {
+  Calendar,
   CalendarCheck,
+  Check,
   ChevronLeft,
   ChevronRight,
   Eraser,
+  Link2,
   Moon,
+  RefreshCw,
   RotateCcw,
   Save,
   Sun,
+  Trash2,
+  X,
 } from 'lucide-react';
-import type { CalendarEventItem, ShiftConfig, ShiftType } from '../types';
-import { formatDateYYYYMMDD, formatDisplayDate } from '../utils/slovakVoiceParser';
+import type {
+  CalendarEventItem,
+  GoogleCalendarInfo,
+  ShiftConfig,
+  ShiftType,
+} from '../types';
+import {
+  detectShiftTypeFromEvent,
+  extractPairedShiftTemplates,
+} from '../services/googleCalendar';
+import {
+  formatDateYYYYMMDD,
+  formatDisplayDate,
+  formatEventTimeRange,
+} from '../utils/slovakVoiceParser';
+
+interface CyclePreset {
+  id: string;
+  label: string;
+  pattern: (ShiftType | null)[];
+}
+
+const CYCLE_PRESETS: CyclePreset[] = [
+  {
+    id: '2d2n4v',
+    label: 'Cyklus 2D · 2N · 4V',
+    pattern: ['day', 'day', 'night', 'night', null, null, null, null],
+  },
+  {
+    id: '1d1n2v',
+    label: 'Cyklus 1D · 1N · 2V',
+    pattern: ['day', 'night', null, null],
+  },
+];
+
+type BrushMode = ShiftType | 'clear' | 'delete-existing';
 
 interface ShiftPlannerProps {
-  events: CalendarEventItem[];
+  calendars: GoogleCalendarInfo[];
+  selectedCalendarId: string;
+  selectedCalendarName: string;
+  onSelectCalendar: (calendarId: string) => void;
+  monthEvents: CalendarEventItem[];
+  isLoadingMonthEvents: boolean;
+  onRefreshMonthEvents: () => void;
+  viewYear: number;
+  viewMonth: number;
+  onChangeMonth: (year: number, month: number) => void;
   shiftConfig: ShiftConfig;
   onSaveShiftConfig: (next: ShiftConfig) => void;
   onBulkCreateShifts: (entries: { dateStr: string; shiftType: ShiftType }[]) => void;
+  onDeleteEvent: (ev: CalendarEventItem) => void;
+  onBulkDeleteEvents: (events: CalendarEventItem[]) => void;
 }
 
 const WEEKDAY_HEADERS = ['Po', 'Ut', 'St', 'Št', 'Pi', 'So', 'Ne'];
 
 export function ShiftPlanner({
-  events,
+  calendars,
+  selectedCalendarId,
+  selectedCalendarName,
+  onSelectCalendar,
+  monthEvents,
+  isLoadingMonthEvents,
+  onRefreshMonthEvents,
+  viewYear,
+  viewMonth,
+  onChangeMonth,
   shiftConfig,
   onSaveShiftConfig,
   onBulkCreateShifts,
+  onDeleteEvent,
+  onBulkDeleteEvents,
 }: ShiftPlannerProps) {
-  const today = new Date();
-  const [viewYear, setViewYear] = useState(today.getFullYear());
-  const [viewMonth, setViewMonth] = useState(today.getMonth());
-  const [brush, setBrush] = useState<ShiftType | 'clear'>('day');
+  const [brush, setBrush] = useState<BrushMode>('day');
   const [staged, setStaged] = useState<Record<string, ShiftType>>({});
+  const [selectedDeleteIds, setSelectedDeleteIds] = useState<Record<string, boolean>>({});
+  const [pendingCycle, setPendingCycle] = useState<CyclePreset | null>(null);
+  const [lastAppliedCycleNote, setLastAppliedCycleNote] = useState<string | null>(null);
   const [editingDefs, setEditingDefs] = useState(false);
   const [draftConfig, setDraftConfig] = useState<ShiftConfig>(shiftConfig);
 
@@ -48,7 +110,6 @@ export function ShiftPlanner({
   const cells = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
-    // Convert JS Sunday=0..Saturday=6 to Monday=0..Sunday=6
     const startOffset = (firstDay.getDay() + 6) % 7;
 
     const list: { dateStr: string | null; dayNum: number | null; isToday: boolean }[] = [];
@@ -64,10 +125,10 @@ export function ShiftPlanner({
     return list;
   }, [viewYear, viewMonth]);
 
-  // Map existing calendar events by dateStr
+  // Group existing calendar events in the selected Shift Calendar by YYYY-MM-DD
   const existingByDate = useMemo(() => {
     const map: Record<string, CalendarEventItem[]> = {};
-    for (const ev of events) {
+    for (const ev of monthEvents) {
       const raw = ev.start.dateTime || ev.start.date;
       if (!raw) continue;
       const dateKey = raw.slice(0, 10);
@@ -75,7 +136,51 @@ export function ShiftPlanner({
       map[dateKey].push(ev);
     }
     return map;
-  }, [events]);
+  }, [monthEvents]);
+
+  // Detect existing Day / Night shift templates in the selected sub-calendar for pairing
+  const detectedTemplates = useMemo(
+    () => extractPairedShiftTemplates(monthEvents, shiftConfig),
+    [monthEvents, shiftConfig]
+  );
+
+  const pairingSuggestion = useMemo(() => {
+    const { day, night } = detectedTemplates;
+    if (!day && !night) return null;
+
+    const dayDiffers =
+      Boolean(day) &&
+      (day!.label !== shiftConfig.day.label ||
+        day!.startTime !== shiftConfig.day.startTime ||
+        day!.endTime !== shiftConfig.day.endTime);
+
+    const nightDiffers =
+      Boolean(night) &&
+      (night!.label !== shiftConfig.night.label ||
+        night!.startTime !== shiftConfig.night.startTime ||
+        night!.endTime !== shiftConfig.night.endTime);
+
+    if (!dayDiffers && !nightDiffers) return null;
+
+    const mergedConfig: ShiftConfig = {
+      day: day ? { ...day, type: 'day' } : shiftConfig.day,
+      night: night ? { ...night, type: 'night' } : shiftConfig.night,
+    };
+
+    return { day, night, mergedConfig };
+  }, [detectedTemplates, shiftConfig]);
+
+  // Monthly totals of existing shifts in the connected Shift Calendar
+  const existingMonthCounts = useMemo(() => {
+    let day = 0;
+    let night = 0;
+    for (const ev of monthEvents) {
+      const kind = detectShiftTypeFromEvent(ev, shiftConfig);
+      if (kind === 'day') day++;
+      if (kind === 'night') night++;
+    }
+    return { day, night };
+  }, [monthEvents, shiftConfig]);
 
   const stagedEntries = useMemo(() => {
     return Object.entries(staged)
@@ -83,7 +188,70 @@ export function ShiftPlanner({
       .map(([dateStr, shiftType]) => ({ dateStr, shiftType }));
   }, [staged]);
 
-  const toggleDay = (dateStr: string) => {
+  const selectedEventsToDelete = useMemo(() => {
+    return monthEvents.filter((ev) => Boolean(selectedDeleteIds[ev.id]));
+  }, [monthEvents, selectedDeleteIds]);
+
+  const toggleDeleteSelection = (eventId: string) => {
+    setSelectedDeleteIds((prev) => {
+      const next = { ...prev };
+      if (next[eventId]) {
+        delete next[eventId];
+      } else {
+        next[eventId] = true;
+      }
+      return next;
+    });
+  };
+
+  const applyCycleFromDate = (startDateStr: string, cycle: CyclePreset) => {
+    const [sy, sm, sd] = startDateStr.split('-').map(Number);
+    const daysInMonth = new Date(sy, sm, 0).getDate();
+    const next: Record<string, ShiftType> = { ...staged };
+    let idx = 0;
+
+    for (let d = sd; d <= daysInMonth; d++) {
+      const dt = new Date(sy, sm - 1, d);
+      const dateStr = formatDateYYYYMMDD(dt);
+      const item = cycle.pattern[idx % cycle.pattern.length];
+      if (item) {
+        next[dateStr] = item;
+      } else {
+        delete next[dateStr];
+      }
+      idx++;
+    }
+
+    setStaged(next);
+    setPendingCycle(null);
+    setLastAppliedCycleNote(`${cycle.label} aplikovaný od ${formatDisplayDate(startDateStr)}`);
+  };
+
+  const handleDayClick = (dateStr: string) => {
+    if (pendingCycle) {
+      applyCycleFromDate(dateStr, pendingCycle);
+      return;
+    }
+
+    if (brush === 'delete-existing') {
+      const dayEvents = existingByDate[dateStr] || [];
+      if (dayEvents.length === 0) return;
+      const allMarked = dayEvents.every((ev) => Boolean(selectedDeleteIds[ev.id]));
+      setSelectedDeleteIds((prev) => {
+        const next = { ...prev };
+        for (const ev of dayEvents) {
+          if (allMarked) {
+            delete next[ev.id];
+          } else {
+            next[ev.id] = true;
+          }
+        }
+        return next;
+      });
+      return;
+    }
+
+    setLastAppliedCycleNote(null);
     setStaged((prev) => {
       const next = { ...prev };
       if (brush === 'clear') {
@@ -97,43 +265,21 @@ export function ShiftPlanner({
     });
   };
 
-  const applyCyclePattern = (pattern: (ShiftType | null)[]) => {
-    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
-    const startDay =
-      viewYear === today.getFullYear() && viewMonth === today.getMonth()
-        ? today.getDate()
-        : 1;
-    const next: Record<string, ShiftType> = { ...staged };
-    let idx = 0;
-    for (let d = startDay; d <= daysInMonth; d++) {
-      const dt = new Date(viewYear, viewMonth, d);
-      const dateStr = formatDateYYYYMMDD(dt);
-      const item = pattern[idx % pattern.length];
-      if (item) {
-        next[dateStr] = item;
-      } else {
-        delete next[dateStr];
-      }
-      idx++;
-    }
-    setStaged(next);
-  };
-
   const prevMonth = () => {
+    setSelectedDeleteIds({});
     if (viewMonth === 0) {
-      setViewYear((y) => y - 1);
-      setViewMonth(11);
+      onChangeMonth(viewYear - 1, 11);
     } else {
-      setViewMonth((m) => m - 1);
+      onChangeMonth(viewYear, viewMonth - 1);
     }
   };
 
   const nextMonth = () => {
+    setSelectedDeleteIds({});
     if (viewMonth === 11) {
-      setViewYear((y) => y + 1);
-      setViewMonth(0);
+      onChangeMonth(viewYear + 1, 0);
     } else {
-      setViewMonth((m) => m + 1);
+      onChangeMonth(viewYear, viewMonth + 1);
     }
   };
 
@@ -147,6 +293,28 @@ export function ShiftPlanner({
     if (stagedEntries.length === 0) return;
     onBulkCreateShifts(stagedEntries);
     setStaged({});
+    setLastAppliedCycleNote(null);
+  };
+
+  const handleCommitBulkDelete = () => {
+    if (selectedEventsToDelete.length === 0) return;
+    onBulkDeleteEvents(selectedEventsToDelete);
+    setSelectedDeleteIds({});
+  };
+
+  const allMonthEventsSelected =
+    monthEvents.length > 0 && selectedEventsToDelete.length === monthEvents.length;
+
+  const toggleSelectAllMonthEvents = () => {
+    if (allMonthEventsSelected) {
+      setSelectedDeleteIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const ev of monthEvents) {
+        next[ev.id] = true;
+      }
+      setSelectedDeleteIds(next);
+    }
   };
 
   const dayCount = stagedEntries.filter((e) => e.shiftType === 'day').length;
@@ -154,17 +322,47 @@ export function ShiftPlanner({
 
   return (
     <div className="space-y-6">
-      {/* Shift definitions bar */}
+      {/* Sub-calendar connection & shift definitions */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Definícia zmien (uložené v Google Sheets)
-            </h2>
-            <p className="mt-0.5 text-sm text-slate-500">
-              Pri diktovaní alebo hromadnom pridaní sa automaticky použijú tieto časy.
-            </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <Calendar className="h-4 w-4 text-blue-700" />
+              <span>Kalendár zmien:</span>
+            </div>
+            <select
+              aria-label="Vybrať kalendár pre zmeny"
+              value={selectedCalendarId}
+              onChange={(e) => {
+                setSelectedDeleteIds({});
+                onSelectCalendar(e.target.value);
+              }}
+              className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              {calendars.length === 0 ? (
+                <option value="primary">Primárny kalendár</option>
+              ) : (
+                calendars.map((cal) => (
+                  <option key={cal.id} value={cal.id}>
+                    {cal.summary}
+                    {cal.primary ? ' (Primárny)' : ''}
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={onRefreshMonthEvents}
+              aria-label="Obnoviť zmeny z kalendára"
+              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isLoadingMonthEvents ? 'animate-spin' : ''}`}
+              />
+              <span>Obnoviť</span>
+            </button>
           </div>
+
           <button
             type="button"
             onClick={() => {
@@ -173,9 +371,50 @@ export function ShiftPlanner({
             }}
             className="whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
           >
-            {editingDefs ? 'Zavrieť úpravu' : 'Upraviť časy zmien'}
+            {editingDefs ? 'Zavrieť úpravu' : 'Upraviť časy a názvy zmien'}
           </button>
         </div>
+
+        {/* Auto-pairing prompt when existing Shift Calendar events differ from configured template */}
+        {pairingSuggestion && !editingDefs && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-3">
+            <div className="flex items-start gap-2.5 text-xs text-blue-950">
+              <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+              <div>
+                <div className="font-semibold">
+                  V kalendári „{selectedCalendarName}“ sa našli existujúce zmeny:
+                </div>
+                <div className="mt-0.5 font-mono tabular-nums text-blue-900">
+                  {pairingSuggestion.day && (
+                    <span>
+                      {pairingSuggestion.day.label} ({pairingSuggestion.day.startTime}–
+                      {pairingSuggestion.day.endTime})
+                    </span>
+                  )}
+                  {pairingSuggestion.day && pairingSuggestion.night && (
+                    <span className="mx-2" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {pairingSuggestion.night && (
+                    <span>
+                      {pairingSuggestion.night.label} ({pairingSuggestion.night.startTime}–
+                      {pairingSuggestion.night.endTime}
+                      {pairingSuggestion.night.overnight ? ' +1d' : ''})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSaveShiftConfig(pairingSuggestion.mergedConfig)}
+              className="whitespace-nowrap shrink-0 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800"
+            >
+              Spárovať s existujúcimi zmenami
+            </button>
+          </div>
+        )}
 
         {!editingDefs ? (
           <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">
@@ -191,7 +430,7 @@ export function ShiftPlanner({
                   </div>
                 </div>
               </div>
-              <span className="text-xs text-slate-500">Denný režim</span>
+              <span className="text-xs text-slate-500">Spárovaný názov pre dennú</span>
             </div>
 
             <div className="flex items-center justify-between sm:border-l sm:border-slate-100 sm:pl-4">
@@ -207,11 +446,14 @@ export function ShiftPlanner({
                   </div>
                 </div>
               </div>
-              <span className="text-xs text-slate-500">Nočný režim</span>
+              <span className="text-xs text-slate-500">Spárovaný názov pre nočnú</span>
             </div>
           </div>
         ) : (
-          <form onSubmit={handleSaveDefinitions} className="mt-4 space-y-4 border-t border-slate-100 pt-4">
+          <form
+            onSubmit={handleSaveDefinitions}
+            className="mt-4 space-y-4 border-t border-slate-100 pt-4"
+          >
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className="space-y-3 rounded-lg bg-slate-50 p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
@@ -219,7 +461,9 @@ export function ShiftPlanner({
                   <span>Denná zmena</span>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600">Názov v kalendári</label>
+                  <label className="block text-xs font-medium text-slate-600">
+                    Názov udalosti v kalendári
+                  </label>
                   <input
                     type="text"
                     required
@@ -273,7 +517,9 @@ export function ShiftPlanner({
                   <span>Nočná zmena</span>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600">Názov v kalendári</label>
+                  <label className="block text-xs font-medium text-slate-600">
+                    Názov udalosti v kalendári
+                  </label>
                   <input
                     type="text"
                     required
@@ -304,7 +550,9 @@ export function ShiftPlanner({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600">Koniec (ďalší deň)</label>
+                    <label className="block text-xs font-medium text-slate-600">
+                      Koniec (ďalší deň)
+                    </label>
                     <input
                       type="time"
                       required
@@ -362,36 +610,45 @@ export function ShiftPlanner({
 
           {/* Bulk brush controls */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
               <button
                 type="button"
-                onClick={() => setBrush('day')}
+                onClick={() => {
+                  setPendingCycle(null);
+                  setBrush('day');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                  brush === 'day'
+                  !pendingCycle && brush === 'day'
                     ? 'bg-amber-100 text-amber-950 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Sun className="h-3.5 w-3.5 text-amber-600" />
-                <span>Označovať Dennú</span>
+                <span>Denná</span>
               </button>
               <button
                 type="button"
-                onClick={() => setBrush('night')}
+                onClick={() => {
+                  setPendingCycle(null);
+                  setBrush('night');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                  brush === 'night'
+                  !pendingCycle && brush === 'night'
                     ? 'bg-indigo-100 text-indigo-950 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Moon className="h-3.5 w-3.5 text-indigo-700" />
-                <span>Označovať Nočnú</span>
+                <span>Nočná</span>
               </button>
               <button
                 type="button"
-                onClick={() => setBrush('clear')}
+                onClick={() => {
+                  setPendingCycle(null);
+                  setBrush('clear');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                  brush === 'clear'
+                  !pendingCycle && brush === 'clear'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -399,44 +656,129 @@ export function ShiftPlanner({
                 <Eraser className="h-3.5 w-3.5" />
                 <span>Guma</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingCycle(null);
+                  setBrush('delete-existing');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                  !pendingCycle && brush === 'delete-existing'
+                    ? 'bg-red-100 text-red-900 shadow-sm'
+                    : 'text-slate-600 hover:text-red-700'
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                <span>Zmazať existujúce</span>
+              </button>
             </div>
           </div>
         </div>
 
-        {/* Quick cycle shortcuts */}
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span>Klikajte na dni v kalendári pre hromadný výber zmien.</span>
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => applyCyclePattern(['day', 'day', 'night', 'night', null, null, null, null])}
-              className="font-medium text-blue-700 hover:underline whitespace-nowrap"
-            >
-              Vyplniť cyklus 2D · 2N · 4V
-            </button>
+        {/* Cycle selector + monthly existing shift totals */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+            <span className="font-sans text-slate-600">
+              V kalendári „{selectedCalendarName}“:
+            </span>
+            <span className="text-amber-700 font-semibold">
+              {existingMonthCounts.day}× denná
+            </span>
             <span aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={() => applyCyclePattern(['day', 'night', null, null])}
-              className="font-medium text-blue-700 hover:underline whitespace-nowrap"
-            >
-              Cyklus 1D · 1N · 2V
-            </button>
-            {stagedEntries.length > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
+            <span className="text-indigo-700 font-semibold">
+              {existingMonthCounts.night}× nočná
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {CYCLE_PRESETS.map((cycle) => {
+              const isPicking = pendingCycle?.id === cycle.id;
+              return (
                 <button
+                  key={cycle.id}
                   type="button"
-                  onClick={() => setStaged({})}
-                  className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                  onClick={() =>
+                    setPendingCycle((prev) => (prev?.id === cycle.id ? null : cycle))
+                  }
+                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold whitespace-nowrap transition-colors ${
+                    isPicking
+                      ? 'border-blue-600 bg-blue-700 text-white'
+                      : 'border-slate-200 bg-white text-blue-700 hover:bg-blue-50 hover:border-blue-300'
+                  }`}
                 >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>Vymazať výber</span>
+                  {cycle.label}
                 </button>
-              </>
+              );
+            })}
+
+            {stagedEntries.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStaged({});
+                  setLastAppliedCycleNote(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Vymazať výber</span>
+              </button>
             )}
           </div>
         </div>
+
+        {/* Interactive Cycle Start Date Selection Banner */}
+        {pendingCycle && (
+          <div
+            role="status"
+            className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-300 bg-blue-50 px-4 py-2.5 text-sm text-blue-950"
+          >
+            <div>
+              <strong className="font-semibold">{pendingCycle.label}:</strong>{' '}
+              <span>
+                Kliknite na ľubovoľný deň v kalendári nižšie — cyklus sa spustí od vybraného dňa až do konca mesiaca.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPendingCycle(null)}
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Zrušiť</span>
+            </button>
+          </div>
+        )}
+
+        {/* Delete-existing mode instruction banner */}
+        {!pendingCycle && brush === 'delete-existing' && (
+          <div
+            role="status"
+            className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-950"
+          >
+            <div>
+              <strong className="font-semibold">Režim hromadného mazania:</strong>{' '}
+              <span>
+                Klikajte na dni s existujúcimi udalosťami v kalendári, aby ste ich označili na odstránenie (alebo kliknite priamo na ikonu koša pri konkrétnej udalosti).
+              </span>
+            </div>
+            {selectedEventsToDelete.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedDeleteIds({})}
+                className="whitespace-nowrap shrink-0 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+              >
+                Zrušiť výber ({selectedEventsToDelete.length})
+              </button>
+            )}
+          </div>
+        )}
+
+        {lastAppliedCycleNote && !pendingCycle && (
+          <p className="mt-2.5 text-xs font-medium text-emerald-700">
+            {lastAppliedCycleNote}. Jednotlivé dni môžete ešte upraviť kliknutím pred uložením.
+          </p>
+        )}
 
         {/* Calendar Grid */}
         <div className="mt-4 grid grid-cols-7 gap-1.5">
@@ -451,26 +793,61 @@ export function ShiftPlanner({
 
           {cells.map((cell, idx) => {
             if (!cell.dateStr || cell.dayNum === null) {
-              return <div key={`empty-${idx}`} className="min-h-[78px] rounded-lg bg-slate-50/60" />;
+              return (
+                <div
+                  key={`empty-${idx}`}
+                  className="min-h-[96px] rounded-lg bg-slate-50/60"
+                />
+              );
             }
 
             const stagedType = staged[cell.dateStr];
             const dayEvents = existingByDate[cell.dateStr] || [];
+            const hasExistingDay = dayEvents.some(
+              (ev) => detectShiftTypeFromEvent(ev, shiftConfig) === 'day'
+            );
+            const hasExistingNight = dayEvents.some(
+              (ev) => detectShiftTypeFromEvent(ev, shiftConfig) === 'night'
+            );
+            const hasMarkedForDelete = dayEvents.some((ev) =>
+              Boolean(selectedDeleteIds[ev.id])
+            );
+
+            let cellBorderBg = 'border-slate-200 bg-white hover:bg-slate-50';
+            if (hasMarkedForDelete) {
+              cellBorderBg = 'border-red-400 bg-red-50/70';
+            } else if (stagedType === 'day') {
+              cellBorderBg = 'border-amber-500 border-dashed bg-amber-50/90';
+            } else if (stagedType === 'night') {
+              cellBorderBg = 'border-indigo-500 border-dashed bg-indigo-50/90';
+            } else if (hasExistingDay && !hasExistingNight) {
+              cellBorderBg = 'border-amber-200 bg-amber-50/45 hover:bg-amber-50/80';
+            } else if (hasExistingNight && !hasExistingDay) {
+              cellBorderBg = 'border-indigo-200 bg-indigo-50/45 hover:bg-indigo-50/80';
+            } else if (cell.isToday) {
+              cellBorderBg = 'border-blue-500 bg-blue-50/30 hover:bg-blue-50/60';
+            }
+
+            if (pendingCycle) {
+              cellBorderBg +=
+                ' cursor-crosshair hover:border-blue-600 hover:ring-1 hover:ring-blue-500';
+            } else if (brush === 'delete-existing' && dayEvents.length > 0) {
+              cellBorderBg += ' cursor-pointer hover:border-red-400';
+            }
 
             return (
-              <button
+              <div
                 key={cell.dateStr}
-                type="button"
-                onClick={() => toggleDay(cell.dateStr!)}
-                className={`flex min-h-[82px] flex-col justify-between rounded-lg border p-2 text-left transition-colors ${
-                  stagedType === 'day'
-                    ? 'border-amber-400 bg-amber-50/90'
-                    : stagedType === 'night'
-                    ? 'border-indigo-400 bg-indigo-50/90'
-                    : cell.isToday
-                    ? 'border-blue-500 bg-blue-50/30 hover:bg-blue-50/60'
-                    : 'border-slate-200 bg-white hover:bg-slate-50'
-                }`}
+                role="button"
+                tabIndex={0}
+                onClick={() => handleDayClick(cell.dateStr!)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleDayClick(cell.dateStr!);
+                  }
+                }}
+                className={`flex min-h-[96px] flex-col justify-between rounded-lg border p-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${cellBorderBg}`}
               >
                 <div className="flex w-full items-center justify-between">
                   <span
@@ -480,54 +857,97 @@ export function ShiftPlanner({
                   >
                     {cell.dayNum}
                   </span>
-                  {stagedType === 'day' && (
-                    <Sun className="h-3.5 w-3.5 text-amber-600" />
-                  )}
-                  {stagedType === 'night' && (
-                    <Moon className="h-3.5 w-3.5 text-indigo-700" />
-                  )}
+                  <div className="flex items-center gap-1">
+                    {(stagedType === 'day' || hasExistingDay) && (
+                      <Sun className="h-3.5 w-3.5 text-amber-600" />
+                    )}
+                    {(stagedType === 'night' || hasExistingNight) && (
+                      <Moon className="h-3.5 w-3.5 text-indigo-700" />
+                    )}
+                  </div>
                 </div>
 
-                <div className="mt-1 space-y-0.5 overflow-hidden">
+                <div className="mt-1 space-y-1 overflow-hidden">
+                  {/* Existing shifts / events from Google Shift Calendar */}
+                  {dayEvents.map((ev) => {
+                    const kind = detectShiftTypeFromEvent(ev, shiftConfig);
+                    const timeText = formatEventTimeRange(ev.start, ev.end);
+                    const isMarkedDelete = Boolean(selectedDeleteIds[ev.id]);
+
+                    return (
+                      <div
+                        key={ev.id}
+                        className={`flex items-start justify-between gap-1 rounded px-1 py-0.5 text-[11px] leading-tight ${
+                          isMarkedDelete
+                            ? 'bg-red-100 text-red-900 line-through'
+                            : kind === 'day'
+                            ? 'bg-amber-100/80 text-amber-950 font-medium'
+                            : kind === 'night'
+                            ? 'bg-indigo-100/80 text-indigo-950 font-medium'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                        title={`${ev.summary} (${timeText})`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{ev.summary}</div>
+                          {ev.start.dateTime && (
+                            <div className="truncate font-mono text-[10px] opacity-75 tabular-nums">
+                              {timeText}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteEvent(ev);
+                          }}
+                          title="Odstrániť túto udalosť z kalendára"
+                          aria-label={`Odstrániť ${ev.summary}`}
+                          className="shrink-0 rounded p-0.5 text-slate-500 transition-colors hover:bg-red-100 hover:text-red-700"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {/* Newly staged shift waiting to be saved */}
                   {stagedType && (
                     <div
-                      className={`truncate text-[11px] font-semibold ${
-                        stagedType === 'day' ? 'text-amber-900' : 'text-indigo-900'
+                      className={`truncate rounded px-1 py-0.5 text-[11px] font-semibold ${
+                        stagedType === 'day'
+                          ? 'bg-amber-200/70 text-amber-950'
+                          : 'bg-indigo-200/70 text-indigo-950'
                       }`}
                     >
-                      + {stagedType === 'day' ? 'Denná' : 'Nočná'}
-                    </div>
-                  )}
-                  {dayEvents.slice(0, 2).map((ev) => (
-                    <div
-                      key={ev.id}
-                      className="truncate text-[11px] text-slate-500"
-                      title={ev.summary}
-                    >
-                      {ev.summary}
-                    </div>
-                  ))}
-                  {dayEvents.length > 2 && (
-                    <div className="text-[10px] font-mono text-slate-400">
-                      +{dayEvents.length - 2} ďalšie
+                      + {shiftConfig[stagedType].label}
                     </div>
                   )}
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
 
-        {/* Staged bulk action bar */}
+        {/* Staged bulk save / bulk delete action bar */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-4">
           <div className="text-sm text-slate-600">
-            {stagedEntries.length === 0 ? (
-              <span>Zatiaľ nie sú vybrané žiadne nové zmeny na hromadný zápis.</span>
+            {selectedEventsToDelete.length > 0 ? (
+              <span className="font-medium text-red-800 tabular-nums">
+                Označené na odstránenie z „{selectedCalendarName}“:{' '}
+                <strong>{selectedEventsToDelete.length}</strong>{' '}
+                {selectedEventsToDelete.length === 1 ? 'udalosť' : 'udalostí'}
+              </span>
+            ) : stagedEntries.length === 0 ? (
+              <span>
+                Klikajte na dni pre nové zmeny, vyberte cyklus, alebo prepnite na „Zmazať existujúce“.
+              </span>
             ) : (
               <span className="tabular-nums">
-                Vybrané na zápis:{' '}
+                Pripravené na zápis do „{selectedCalendarName}“:{' '}
                 <strong className="text-slate-900">{stagedEntries.length}</strong>{' '}
-                ({dayCount}× denná · {nightCount}× nočná —{' '}
+                ({dayCount}× {shiftConfig.day.label} · {nightCount}× {shiftConfig.night.label} —{' '}
                 {stagedEntries
                   .slice(0, 3)
                   .map((e) => formatDisplayDate(e.dateStr))
@@ -537,16 +957,137 @@ export function ShiftPlanner({
             )}
           </div>
 
-          <button
-            type="button"
-            disabled={stagedEntries.length === 0}
-            onClick={handleCommitBulk}
-            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
-          >
-            <CalendarCheck className="h-4 w-4" />
-            <span>Zapísať do Google Kalendára ({stagedEntries.length})</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {selectedEventsToDelete.length > 0 && (
+              <button
+                type="button"
+                onClick={handleCommitBulkDelete}
+                className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-red-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-700"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>Odstrániť vybrané ({selectedEventsToDelete.length})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={stagedEntries.length === 0}
+              onClick={handleCommitBulk}
+              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+            >
+              <CalendarCheck className="h-4 w-4" />
+              <span>
+                Zapísať do „{selectedCalendarName}“ ({stagedEntries.length})
+              </span>
+            </button>
+          </div>
         </div>
+      </section>
+
+      {/* Existing events in current month — easy single & bulk delete list */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Existujúce udalosti v mesiaci {monthLabel} ({monthEvents.length})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Kalendár „{selectedCalendarName}“ — môžete odstrániť jednotlivé udalosti alebo vybrať viacero naraz.
+            </p>
+          </div>
+
+          {monthEvents.length > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleSelectAllMonthEvents}
+                className="whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {allMonthEventsSelected ? 'Zrušiť výber všetkých' : 'Vybrať všetky'}
+              </button>
+              {selectedEventsToDelete.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleCommitBulkDelete}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Odstrániť vybrané ({selectedEventsToDelete.length})</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {monthEvents.length === 0 ? (
+          <p className="mt-4 text-sm text-slate-500">
+            V tomto mesiaci zatiaľ nie sú v kalendári „{selectedCalendarName}“ žiadne udalosti.
+          </p>
+        ) : (
+          <ul className="mt-2 divide-y divide-slate-100">
+            {monthEvents.map((ev) => {
+              const dateKey = (ev.start.dateTime || ev.start.date || '').slice(0, 10);
+              const kind = detectShiftTypeFromEvent(ev, shiftConfig);
+              const checked = Boolean(selectedDeleteIds[ev.id]);
+
+              return (
+                <li
+                  key={ev.id}
+                  className="flex items-center justify-between gap-3 py-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleDeleteSelection(ev.id)}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  >
+                    <span
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                        checked
+                          ? 'border-red-600 bg-red-600 text-white'
+                          : 'border-slate-300 bg-white hover:border-red-500'
+                      }`}
+                    >
+                      {checked && <Check className="h-3 w-3" />}
+                    </span>
+
+                    {kind === 'day' && (
+                      <Sun className="h-4 w-4 shrink-0 text-amber-600" />
+                    )}
+                    {kind === 'night' && (
+                      <Moon className="h-4 w-4 shrink-0 text-indigo-700" />
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <span
+                        className={`text-sm font-medium ${
+                          checked ? 'text-red-800 line-through' : 'text-slate-900'
+                        }`}
+                      >
+                        {ev.summary || '(Bez názvu)'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span>{formatDisplayDate(dateKey)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {formatEventTimeRange(ev.start, ev.end)}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onDeleteEvent(ev)}
+                    className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Odstrániť</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
     </div>
   );

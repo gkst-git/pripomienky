@@ -13,11 +13,21 @@ export interface ShiftConfig {
   night: ShiftDefinition;
 }
 
+export interface GoogleCalendarInfo {
+  id: string;
+  summary: string;
+  primary?: boolean;
+  backgroundColor?: string;
+  accessRole?: string;
+}
+
 export interface CalendarEventItem {
   id: string;
   summary: string;
   description?: string;
   location?: string;
+  calendarId?: string;
+  calendarSummary?: string;
   start: {
     dateTime?: string;
     date?: string;

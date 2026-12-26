@@ -26,8 +26,8 @@ import {
   formatDisplayDate,
   formatEventTimeRange,
   haversineDistanceMeters,
-  stripDiacritics,
 } from '../utils/slovakVoiceParser';
+import { detectShiftTypeFromEvent } from '../services/googleCalendar';
 
 interface OverviewPanelProps {
   events: CalendarEventItem[];
@@ -105,13 +105,6 @@ export function OverviewPanel({
     () => geofences.filter((g) => g.active),
     [geofences]
   );
-
-  const detectShiftType = (summary: string): ShiftType | null => {
-    const norm = stripDiacritics(summary || '');
-    if (norm.includes('nocn')) return 'night';
-    if (norm.includes('denn')) return 'day';
-    return null;
-  };
 
   const handleQuickRemSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -298,12 +291,12 @@ export function OverviewPanel({
             <ul className="mt-2 divide-y divide-slate-100">
               {upcomingEvents.map((ev) => {
                 const startDateStr = (ev.start.dateTime || ev.start.date || '').slice(0, 10);
-                const shiftKind = detectShiftType(ev.summary);
+                const shiftKind = detectShiftTypeFromEvent(ev, shiftConfig);
                 const isTodayEv = startDateStr === todayStr;
 
                 return (
                   <li
-                    key={ev.id}
+                    key={`${ev.calendarId || 'primary'}-${ev.id}`}
                     className="flex items-start justify-between gap-3 py-3.5"
                   >
                     <div className="min-w-0 flex-1">
@@ -327,6 +320,12 @@ export function OverviewPanel({
                         <span className="font-mono tabular-nums text-slate-600">
                           {formatEventTimeRange(ev.start, ev.end)}
                         </span>
+                        {ev.calendarSummary && ev.calendarId && ev.calendarId !== 'primary' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-slate-500">{ev.calendarSummary}</span>
+                          </>
+                        )}
                         {ev.location && (
                           <>
                             <span aria-hidden="true">·</span>

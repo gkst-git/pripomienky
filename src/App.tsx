@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   BellRing,
@@ -16,6 +16,7 @@ import {
   type CalendarEventItem,
   type ConfirmRequest,
   type GeofenceZone,
+  type GoogleCalendarInfo,
   type NoteItem,
   type ReminderItem,
   type ShiftConfig,
@@ -27,8 +28,13 @@ import {
   buildShiftEventDateTimes,
   createBulkCalendarEvents,
   createCalendarEvent,
+  deleteBulkCalendarEvents,
   deleteCalendarEvent,
+  fetchCalendarList,
+  fetchMonthCalendarEvents,
   fetchUpcomingEvents,
+  findPreferredShiftCalendar,
+  saveCalendarId,
 } from './services/googleCalendar';
 import {
   initializeAndLoadDatabase,
@@ -67,6 +73,7 @@ export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
   const [user, setUser] = useState<User | null>(null);
+  const [rememberedUser, setRememberedUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -78,10 +85,18 @@ export default function App() {
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
-  // Live Google Calendar state
+  // Google Calendar & Shift Sub-calendar state
+  const nowDate = new Date();
+  const [calendars, setCalendars] = useState<GoogleCalendarInfo[]>([]);
+  const [selectedShiftCalendarId, setSelectedShiftCalendarId] = useState<string>('primary');
   const [events, setEvents] = useState<CalendarEventItem[]>([]);
   const [isLoadingEvents, setIsLoadingEvents] = useState(false);
   const [eventsError, setEventsError] = useState<string | null>(null);
+
+  const [shiftViewYear, setShiftViewYear] = useState(nowDate.getFullYear());
+  const [shiftViewMonth, setShiftViewMonth] = useState(nowDate.getMonth());
+  const [shiftMonthEvents, setShiftMonthEvents] = useState<CalendarEventItem[]>([]);
+  const [isLoadingShiftMonth, setIsLoadingShiftMonth] = useState(false);
 
   // Live Google Sheets DB state
   const [spreadsheetId, setSpreadsheetId] = useState<string | null>(null);
@@ -115,6 +130,11 @@ export default function App() {
     geofencesRef.current = geofences;
   }, [geofences]);
 
+  const selectedShiftCalendarName = useMemo(() => {
+    const match = calendars.find((c) => c.id === selectedShiftCalendarId);
+    return match?.summary || 'Shift Calendar';
+  }, [calendars, selectedShiftCalendarId]);
+
   // Listen to global Google Maps quota exceeded event
   useEffect(() => {
     const handler = () => setMapsQuotaExceeded(true);
@@ -147,12 +167,22 @@ export default function App() {
     [showToast]
   );
 
-  const loadCalendarEvents = useCallback(
-    async (accessToken: string) => {
+  const loadUpcomingEventsForCalendars = useCallback(
+    async (
+      accessToken: string,
+      shiftCalId: string,
+      shiftCalName?: string
+    ) => {
       setIsLoadingEvents(true);
       setEventsError(null);
       try {
-        const items = await fetchUpcomingEvents(accessToken);
+        const list: { id: string; summary?: string }[] = [
+          { id: 'primary', summary: 'Primárny kalendár' },
+        ];
+        if (shiftCalId && shiftCalId !== 'primary') {
+          list.push({ id: shiftCalId, summary: shiftCalName || 'Shift Calendar' });
+        }
+        const items = await fetchUpcomingEvents(accessToken, list);
         setEvents(items);
       } catch (err) {
         if (err instanceof AuthExpiredError) {
@@ -164,6 +194,33 @@ export default function App() {
         );
       } finally {
         setIsLoadingEvents(false);
+      }
+    },
+    [handleApiError]
+  );
+
+  const loadShiftMonthEvents = useCallback(
+    async (
+      accessToken: string,
+      calendarId: string,
+      year: number,
+      month: number,
+      calendarName?: string
+    ) => {
+      setIsLoadingShiftMonth(true);
+      try {
+        const items = await fetchMonthCalendarEvents(
+          accessToken,
+          calendarId,
+          year,
+          month,
+          calendarName
+        );
+        setShiftMonthEvents(items);
+      } catch (err) {
+        handleApiError(err, 'Nepodarilo sa načítať zmeny z kalendára.');
+      } finally {
+        setIsLoadingShiftMonth(false);
       }
     },
     [handleApiError]
@@ -201,12 +258,14 @@ export default function App() {
     const unsubscribe = initAuth(
       (signedInUser, accessToken) => {
         setUser(signedInUser);
+        setRememberedUser(signedInUser);
         setToken(accessToken);
         setNeedsAuth(false);
         setIsCheckingAuth(false);
       },
-      () => {
+      (savedUser) => {
         setUser(null);
+        setRememberedUser(savedUser);
         setToken(null);
         setNeedsAuth(true);
         setIsCheckingAuth(false);
@@ -215,19 +274,79 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Load workspace data when authenticated with token
+  // Load sub-calendars & Sheets DB when authenticated
   useEffect(() => {
     if (!token || needsAuth) return;
-    void loadCalendarEvents(token);
-    void loadSheetsDatabase(token);
-  }, [token, needsAuth, loadCalendarEvents, loadSheetsDatabase]);
 
-  const handleLogin = async () => {
+    void loadSheetsDatabase(token);
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await fetchCalendarList(token);
+        if (cancelled) return;
+        setCalendars(list);
+        const preferred = findPreferredShiftCalendar(list);
+        const targetId = preferred?.id || 'primary';
+        const targetName = preferred?.summary || 'Primárny kalendár';
+        setSelectedShiftCalendarId(targetId);
+        await loadUpcomingEventsForCalendars(token, targetId, targetName);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof AuthExpiredError) {
+          handleApiError(err, '');
+          return;
+        }
+        // Fallback cleanly to primary calendar if calendarList fails
+        await loadUpcomingEventsForCalendars(token, 'primary', 'Primárny kalendár');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, needsAuth, loadSheetsDatabase, loadUpcomingEventsForCalendars, handleApiError]);
+
+  // Reload Shift Planner month events whenever selected calendar or visible month changes
+  useEffect(() => {
+    if (!token || needsAuth) return;
+    void loadShiftMonthEvents(
+      token,
+      selectedShiftCalendarId,
+      shiftViewYear,
+      shiftViewMonth,
+      selectedShiftCalendarName
+    );
+  }, [
+    token,
+    needsAuth,
+    selectedShiftCalendarId,
+    selectedShiftCalendarName,
+    shiftViewYear,
+    shiftViewMonth,
+    loadShiftMonthEvents,
+  ]);
+
+  const handleSelectShiftCalendar = (calendarId: string) => {
+    setSelectedShiftCalendarId(calendarId);
+    saveCalendarId(calendarId);
+    if (token) {
+      const calName =
+        calendars.find((c) => c.id === calendarId)?.summary || 'Shift Calendar';
+      void loadUpcomingEventsForCalendars(token, calendarId, calName);
+    }
+  };
+
+  const handleLogin = async (options?: {
+    loginHint?: string;
+    forceAccountSelect?: boolean;
+  }) => {
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn(options);
       setUser(result.user);
+      setRememberedUser(result.user);
       setToken(result.accessToken);
       setNeedsAuth(false);
     } catch (err) {
@@ -248,8 +367,12 @@ export default function App() {
     setIsTrackingGps(false);
     await logout();
     setUser(null);
+    setRememberedUser(null);
     setToken(null);
+    setCalendars([]);
+    setSelectedShiftCalendarId('primary');
     setEvents([]);
+    setShiftMonthEvents([]);
     setReminders([]);
     setNotes([]);
     setGeofences([]);
@@ -317,7 +440,6 @@ export default function App() {
           );
           if (dist <= zone.radiusMeters) {
             const last = lastTriggeredMapRef.current[zone.id] || 0;
-            // 15 minute cooldown per zone
             if (nowMs - last > 15 * 60 * 1000) {
               lastTriggeredMapRef.current[zone.id] = nowMs;
               triggerGeofenceAlert(zone);
@@ -363,10 +485,45 @@ export default function App() {
     }
   };
 
+  // Refresh both Overview + Shift Planner month views
+  const refreshAllCalendars = useCallback(
+    async (accessToken: string) => {
+      await Promise.all([
+        loadUpcomingEventsForCalendars(
+          accessToken,
+          selectedShiftCalendarId,
+          selectedShiftCalendarName
+        ),
+        loadShiftMonthEvents(
+          accessToken,
+          selectedShiftCalendarId,
+          shiftViewYear,
+          shiftViewMonth,
+          selectedShiftCalendarName
+        ),
+      ]);
+    },
+    [
+      loadUpcomingEventsForCalendars,
+      loadShiftMonthEvents,
+      selectedShiftCalendarId,
+      selectedShiftCalendarName,
+      shiftViewYear,
+      shiftViewMonth,
+    ]
+  );
+
   // --- Confirmed Google Calendar Mutations ---
 
-  const requestAddShift = (dateStr: string, shiftType: ShiftType) => {
+  const requestAddShift = (
+    dateStr: string,
+    shiftType: ShiftType,
+    calendarIdOverride?: string
+  ) => {
     if (!token) return;
+    const targetCalId = calendarIdOverride || selectedShiftCalendarId;
+    const targetCalName =
+      calendars.find((c) => c.id === targetCalId)?.summary || selectedShiftCalendarName;
     const def = shiftConfig[shiftType];
     const { startDateTime, endDateTime } = buildShiftEventDateTimes(
       dateStr,
@@ -376,22 +533,28 @@ export default function App() {
     );
 
     setConfirmRequest({
-      title: `Pridať ${def.label.toLowerCase()} do Google Kalendára?`,
-      description: 'Vytvorí sa nová udalosť vo vašom primárnom Google Kalendári.',
+      title: `Pridať „${def.label}“ do kalendára „${targetCalName}“?`,
+      description: `Vytvorí sa nová udalosť priamo v kalendári ${targetCalName}.`,
       details: [
         `${formatDisplayDate(dateStr)} · ${def.label} (${def.startTime} – ${def.endTime}${def.overnight ? ' +1d' : ''})`,
       ],
       confirmLabel: 'Zapísať do Kalendára',
       onConfirm: async () => {
         try {
-          await createCalendarEvent(token, {
-            summary: def.label,
-            description: 'Pridané cez Denník & Zmeny',
-            startDateTime,
-            endDateTime,
-          });
-          await loadCalendarEvents(token);
-          showToast(`${def.label} (${formatDisplayDate(dateStr)}) pridaná do kalendára.`);
+          await createCalendarEvent(
+            token,
+            {
+              summary: def.label,
+              description: 'Pridané cez Denník & Zmeny',
+              startDateTime,
+              endDateTime,
+            },
+            targetCalId
+          );
+          await refreshAllCalendars(token);
+          showToast(
+            `${def.label} (${formatDisplayDate(dateStr)}) pridaná do ${targetCalName}.`
+          );
         } catch (err) {
           handleApiError(err, 'Nepodarilo sa zapísať zmenu do kalendára.');
         }
@@ -410,9 +573,8 @@ export default function App() {
     });
 
     setConfirmRequest({
-      title: `Zapísať ${entries.length} zmien do Google Kalendára?`,
-      description:
-        'Hromadne sa vytvoria nasledujúce udalosti vo vašom primárnom Google Kalendári.',
+      title: `Zapísať ${entries.length} zmien do „${selectedShiftCalendarName}“?`,
+      description: `Hromadne sa vytvoria nasledujúce udalosti v kalendári ${selectedShiftCalendarName}.`,
       details,
       confirmLabel: `Zapísať (${entries.length})`,
       onConfirm: async () => {
@@ -432,9 +594,11 @@ export default function App() {
               endDateTime,
             };
           });
-          await createBulkCalendarEvents(token, inputs);
-          await loadCalendarEvents(token);
-          showToast(`Úspešne zapísaných ${entries.length} zmien do Google Kalendára.`);
+          await createBulkCalendarEvents(token, inputs, selectedShiftCalendarId);
+          await refreshAllCalendars(token);
+          showToast(
+            `Úspešne zapísaných ${entries.length} zmien do ${selectedShiftCalendarName}.`
+          );
         } catch (err) {
           handleApiError(err, 'Nepodarilo sa hromadne zapísať zmeny.');
         }
@@ -448,8 +612,12 @@ export default function App() {
     startTime: string;
     endTime: string;
     location?: string;
+    calendarId?: string;
   }) => {
     if (!token) return;
+    const targetCalId = data.calendarId || selectedShiftCalendarId;
+    const targetCalName =
+      calendars.find((c) => c.id === targetCalId)?.summary || selectedShiftCalendarName;
     const { startDateTime, endDateTime } = buildShiftEventDateTimes(
       data.dateStr,
       data.startTime,
@@ -458,8 +626,8 @@ export default function App() {
     );
 
     setConfirmRequest({
-      title: 'Pridať udalosť do Google Kalendára?',
-      description: 'Nasledujúca udalosť bude vytvorená vo vašom Google Kalendári.',
+      title: `Pridať udalosť do „${targetCalName}“?`,
+      description: `Nasledujúca udalosť bude vytvorená v kalendári ${targetCalName}.`,
       details: [
         `${data.summary}`,
         `${formatDisplayDate(data.dateStr)} · ${data.startTime} – ${data.endTime}${data.location ? ` · ${data.location}` : ''}`,
@@ -467,14 +635,18 @@ export default function App() {
       confirmLabel: 'Pridať udalosť',
       onConfirm: async () => {
         try {
-          await createCalendarEvent(token, {
-            summary: data.summary,
-            location: data.location,
-            startDateTime,
-            endDateTime,
-          });
-          await loadCalendarEvents(token);
-          showToast(`Udalosť „${data.summary}“ bola pridaná do kalendára.`);
+          await createCalendarEvent(
+            token,
+            {
+              summary: data.summary,
+              location: data.location,
+              startDateTime,
+              endDateTime,
+            },
+            targetCalId
+          );
+          await refreshAllCalendars(token);
+          showToast(`Udalosť „${data.summary}“ bola pridaná do ${targetCalName}.`);
         } catch (err) {
           handleApiError(err, 'Nepodarilo sa pridať udalosť.');
         }
@@ -484,8 +656,11 @@ export default function App() {
 
   const requestDeleteEvent = (ev: CalendarEventItem) => {
     if (!token) return;
+    const targetCalendarId = ev.calendarId || 'primary';
+    const targetCalLabel = ev.calendarSummary || 'Google Kalendár';
+
     setConfirmRequest({
-      title: 'Odstrániť udalosť z Google Kalendára?',
+      title: `Odstrániť udalosť z „${targetCalLabel}“?`,
       description:
         'Táto akcia natrvalo vymaže vybranú udalosť z vášho Google Kalendára.',
       details: [ev.summary || '(Bez názvu)'],
@@ -493,11 +668,51 @@ export default function App() {
       destructive: true,
       onConfirm: async () => {
         try {
-          await deleteCalendarEvent(token, ev.id);
-          setEvents((prev) => prev.filter((item) => item.id !== ev.id));
+          await deleteCalendarEvent(token, ev.id, targetCalendarId);
+          setEvents((prev) =>
+            prev.filter(
+              (item) => !(item.id === ev.id && (item.calendarId || 'primary') === targetCalendarId)
+            )
+          );
+          setShiftMonthEvents((prev) => prev.filter((item) => item.id !== ev.id));
           showToast('Udalosť bola odstránená z kalendára.');
         } catch (err) {
           handleApiError(err, 'Nepodarilo sa odstrániť udalosť.');
+        }
+      },
+    });
+  };
+
+  const requestBulkDeleteEvents = (eventsToDelete: CalendarEventItem[]) => {
+    if (!token || eventsToDelete.length === 0) return;
+
+    const details = eventsToDelete.map((ev) => {
+      const dateStr = (ev.start.dateTime || ev.start.date || '').slice(0, 10);
+      return `${formatDisplayDate(dateStr)} (${dateStr}) — ${ev.summary || '(Bez názvu)'}`;
+    });
+
+    setConfirmRequest({
+      title: `Odstrániť ${eventsToDelete.length} udalostí z „${selectedShiftCalendarName}“?`,
+      description:
+        'Táto akcia natrvalo vymaže všetky označené udalosti z vášho Google Kalendára.',
+      details,
+      confirmLabel: `Odstrániť (${eventsToDelete.length})`,
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await deleteBulkCalendarEvents(
+            token,
+            eventsToDelete.map((ev) => ({
+              id: ev.id,
+              calendarId: ev.calendarId || selectedShiftCalendarId,
+            }))
+          );
+          await refreshAllCalendars(token);
+          showToast(
+            `Odstránených ${eventsToDelete.length} udalostí z ${selectedShiftCalendarName}.`
+          );
+        } catch (err) {
+          handleApiError(err, 'Nepodarilo sa odstrániť vybrané udalosti.');
         }
       },
     });
@@ -508,18 +723,18 @@ export default function App() {
   const requestSaveShiftConfig = (nextConfig: ShiftConfig) => {
     if (!token || !spreadsheetId) return;
     setConfirmRequest({
-      title: 'Uložiť nové časy zmien do Google Sheets?',
-      description: 'Aktualizuje definície pre dennú a nočnú zmenu v hárku Nastavenia.',
+      title: 'Uložiť definície zmien do Google Sheets?',
+      description: 'Aktualizuje názvy a časy pre dennú a nočnú zmenu v hárku Nastavenia.',
       details: [
         `${nextConfig.day.label}: ${nextConfig.day.startTime} – ${nextConfig.day.endTime}`,
-        `${nextConfig.night.label}: ${nextConfig.night.startTime} – ${nextConfig.night.endTime} (+1d)`,
+        `${nextConfig.night.label}: ${nextConfig.night.startTime} – ${nextConfig.night.endTime}${nextConfig.night.overnight ? ' (+1d)' : ''}`,
       ],
       confirmLabel: 'Uložiť nastavenia',
       onConfirm: async () => {
         try {
           await saveShiftConfigToSheet(token, spreadsheetId, nextConfig);
           setShiftConfig(nextConfig);
-          showToast('Definície zmien boli uložené do Google Sheets.');
+          showToast('Definície zmien boli uložené a spárované.');
         } catch (err) {
           handleApiError(err, 'Nepodarilo sa uložiť nastavenia zmien.');
         }
@@ -798,13 +1013,15 @@ export default function App() {
     );
   }
 
-  // Signed-out landing gate
+  // Signed-out / quick-reconnect landing gate
   if (needsAuth) {
     return (
       <>
         {quotaBanner}
         <SignedOutLanding
-          onSignIn={handleLogin}
+          rememberedUser={rememberedUser}
+          onSignIn={(opts) => void handleLogin(opts)}
+          onSignOutCompletely={() => void handleLogout()}
           isSigningIn={isLoggingIn}
           notice={authNotice}
         />
@@ -911,6 +1128,21 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              {calendars.length > 0 && (
+                <select
+                  aria-label="Aktívny cieľový kalendár"
+                  value={selectedShiftCalendarId}
+                  onChange={(e) => handleSelectShiftCalendar(e.target.value)}
+                  className="h-9 max-w-[165px] sm:max-w-[220px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-800 focus:border-blue-600 focus:bg-white focus:outline-none"
+                >
+                  {calendars.map((cal) => (
+                    <option key={cal.id} value={cal.id}>
+                      {cal.summary}
+                      {cal.primary ? ' (Primárny)' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 onClick={() => setVoiceModalOpen(true)}
@@ -982,7 +1214,14 @@ export default function App() {
                     shiftConfig={shiftConfig}
                     isTrackingGps={isTrackingGps}
                     userPosition={userPosition}
-                    onRefreshEvents={() => token && void loadCalendarEvents(token)}
+                    onRefreshEvents={() =>
+                      token &&
+                      void loadUpcomingEventsForCalendars(
+                        token,
+                        selectedShiftCalendarId,
+                        selectedShiftCalendarName
+                      )
+                    }
                     onOpenVoiceModal={() => setVoiceModalOpen(true)}
                     onQuickAddShift={requestAddShift}
                     onDeleteEvent={requestDeleteEvent}
@@ -995,10 +1234,33 @@ export default function App() {
 
                 {activeTab === 'shifts' && (
                   <ShiftPlanner
-                    events={events}
+                    calendars={calendars}
+                    selectedCalendarId={selectedShiftCalendarId}
+                    selectedCalendarName={selectedShiftCalendarName}
+                    onSelectCalendar={handleSelectShiftCalendar}
+                    monthEvents={shiftMonthEvents}
+                    isLoadingMonthEvents={isLoadingShiftMonth}
+                    onRefreshMonthEvents={() =>
+                      token &&
+                      void loadShiftMonthEvents(
+                        token,
+                        selectedShiftCalendarId,
+                        shiftViewYear,
+                        shiftViewMonth,
+                        selectedShiftCalendarName
+                      )
+                    }
+                    viewYear={shiftViewYear}
+                    viewMonth={shiftViewMonth}
+                    onChangeMonth={(y, m) => {
+                      setShiftViewYear(y);
+                      setShiftViewMonth(m);
+                    }}
                     shiftConfig={shiftConfig}
                     onSaveShiftConfig={requestSaveShiftConfig}
                     onBulkCreateShifts={requestBulkCreateShifts}
+                    onDeleteEvent={requestDeleteEvent}
+                    onBulkDeleteEvents={requestBulkDeleteEvents}
                   />
                 )}
 
@@ -1051,6 +1313,8 @@ export default function App() {
       <VoiceDictationModal
         open={voiceModalOpen}
         shiftConfig={shiftConfig}
+        calendars={calendars}
+        selectedCalendarId={selectedShiftCalendarId}
         onClose={() => setVoiceModalOpen(false)}
         onSubmitShift={requestAddShift}
         onSubmitEvent={requestAddEvent}

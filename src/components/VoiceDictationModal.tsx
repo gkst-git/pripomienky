@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarPlus, Mic, MicOff, Moon, StickyNote, Sun, CheckSquare, X } from 'lucide-react';
-import type { ShiftConfig, ShiftType } from '../types';
+import type { GoogleCalendarInfo, ShiftConfig, ShiftType } from '../types';
 import {
   formatDateYYYYMMDD,
   formatDisplayDate,
@@ -32,14 +32,17 @@ interface SpeechRecognitionLike {
 interface VoiceDictationModalProps {
   open: boolean;
   shiftConfig: ShiftConfig;
+  calendars: GoogleCalendarInfo[];
+  selectedCalendarId: string;
   onClose: () => void;
-  onSubmitShift: (dateStr: string, shiftType: ShiftType) => void;
+  onSubmitShift: (dateStr: string, shiftType: ShiftType, calendarId?: string) => void;
   onSubmitEvent: (data: {
     summary: string;
     dateStr: string;
     startTime: string;
     endTime: string;
     location?: string;
+    calendarId?: string;
   }) => void;
   onSubmitReminder: (title: string, dueDate: string) => void;
   onSubmitNote: (content: string) => void;
@@ -48,6 +51,8 @@ interface VoiceDictationModalProps {
 export function VoiceDictationModal({
   open,
   shiftConfig,
+  calendars,
+  selectedCalendarId,
   onClose,
   onSubmitShift,
   onSubmitEvent,
@@ -65,6 +70,7 @@ export function VoiceDictationModal({
   const [endTime, setEndTime] = useState('10:00');
   const [shiftType, setShiftType] = useState<ShiftType>('night');
   const [location, setLocation] = useState('');
+  const [targetCalendarId, setTargetCalendarId] = useState(selectedCalendarId);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
@@ -88,7 +94,8 @@ export function VoiceDictationModal({
     setStartTime('09:00');
     setEndTime('10:00');
     setLocation('');
-  }, [open]);
+    setTargetCalendarId(selectedCalendarId);
+  }, [open, selectedCalendarId]);
 
   const parsed = useMemo(() => {
     if (!transcript.trim()) return null;
@@ -169,7 +176,7 @@ export function VoiceDictationModal({
     e.preventDefault();
     if (activeKind === 'shift') {
       onClose();
-      onSubmitShift(dateStr, shiftType);
+      onSubmitShift(dateStr, shiftType, targetCalendarId);
       return;
     }
     if (activeKind === 'reminder') {
@@ -192,6 +199,7 @@ export function VoiceDictationModal({
       startTime,
       endTime,
       location: location.trim() || undefined,
+      calendarId: targetCalendarId,
     });
   };
 
@@ -490,6 +498,26 @@ export function VoiceDictationModal({
                 placeholder="Krátka poznámka do Google Sheets…"
                 className="mt-1 w-full rounded-lg border border-slate-200 p-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
               />
+            </div>
+          )}
+
+          {(activeKind === 'shift' || activeKind === 'event') && calendars.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600">
+                Cieľový Google Kalendár
+              </label>
+              <select
+                value={targetCalendarId}
+                onChange={(e) => setTargetCalendarId(e.target.value)}
+                className="mt-1 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                {calendars.map((cal) => (
+                  <option key={cal.id} value={cal.id}>
+                    {cal.summary}
+                    {cal.primary ? ' (Primárny)' : ''}
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 
