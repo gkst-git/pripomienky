@@ -1,0 +1,11 @@
+{
+  "name": "Denník & Zmeny",
+  "description": "Osobný dashboard pre Google Kalendár, diktovanie udalostí, plánovač denných a nočných zmien, rýchle poznámky, pripomienky v Google Sheets a geo-fencing.",
+  "requestFramePermissions": [
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
